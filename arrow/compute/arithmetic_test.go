@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -2534,6 +2535,57 @@ func (s *ScalarBinaryTemporalArithmeticSuite) TestTemporalAddSub() {
 	}
 }
 
+func (s *ScalarBinaryTemporalArithmeticSuite) TestTimeDurationNullSlotValues() {
+	// the value in a null slot is arbitrary, so it must not be reported as out of range
+	for _, tt := range []struct {
+		time, dur arrow.DataType
+		tooLong   arrow.Duration // more than a day
+	}{
+		{arrow.FixedWidthTypes.Time32s, arrow.FixedWidthTypes.Duration_s, 25 * 3600},
+		{arrow.FixedWidthTypes.Time32ms, arrow.FixedWidthTypes.Duration_ms, 25 * 3600 * 1e3},
+		{arrow.FixedWidthTypes.Time64us, arrow.FixedWidthTypes.Duration_us, 25 * 3600 * 1e6},
+		{arrow.FixedWidthTypes.Time64ns, arrow.FixedWidthTypes.Duration_ns, 25 * 3600 * 1e9},
+	} {
+		s.Run(tt.time.String(), func() {
+			newTimes := func(json string) compute.Datum {
+				arr := s.getArr(tt.time, json)
+				defer arr.Release()
+				return compute.NewDatum(arr)
+			}
+			newDurations := func(valid []bool) compute.Datum {
+				bldr := array.NewDurationBuilder(s.mem, tt.dur.(*arrow.DurationType))
+				defer bldr.Release()
+				bldr.AppendValues([]arrow.Duration{1, tt.tooLong, 2}, valid)
+				arr := bldr.NewArray()
+				defer arr.Release()
+				return compute.NewDatum(arr)
+			}
+
+			times, timesNull := newTimes(`[10, 20, 30]`), newTimes(`[10, null, 30]`)
+			defer times.Release()
+			defer timesNull.Release()
+			durations, durationsNull := newDurations(nil), newDurations([]bool{true, false, true})
+			defer durations.Release()
+			defer durationsNull.Release()
+
+			for _, fn := range []string{"add", "add_unchecked", "subtract", "subtract_unchecked"} {
+				expected := newTimes(`[11, null, 32]`)
+				if strings.HasPrefix(fn, "subtract") {
+					expected.Release()
+					expected = newTimes(`[9, null, 28]`)
+				}
+				defer expected.Release()
+				checkScalarBinary(s.T(), fn, times, durationsNull, expected, nil)
+				checkScalarBinary(s.T(), fn, timesNull, durations, expected, nil)
+
+				// the same duration still fails in a row that is not null
+				_, err := compute.CallFunction(s.ctx, fn, nil, times, durations)
+				s.ErrorIs(err, arrow.ErrInvalid, fn)
+			}
+		})
+	}
+}
+
 func (s *ScalarBinaryTemporalArithmeticSuite) TestTime32SubtractChunked() {
 	// each chunk after the first is written at an offset into the
 	// shared output, and must not overwrite the earlier chunks
@@ -2695,6 +2747,94 @@ func TestUnaryArithmeticNull(t *testing.T) {
 
 	for _, fn := range []string{"sign", "atan", "bit_wise_not", "floor", "ceil", "trunc", "round"} {
 		assertNullToNull(t, context.TODO(), fn, memory.DefaultAllocator)
+	}
+}
+
+// The value in a null slot is arbitrary, so it must not make a function fail,
+// even if it would in a row that is not null.
+func TestIntegerArithmeticNullSlotValues(t *testing.T) {
+	t.Run("int8", testIntegerArithmeticNullSlotValues[int8])
+	t.Run("int16", testIntegerArithmeticNullSlotValues[int16])
+	t.Run("int32", testIntegerArithmeticNullSlotValues[int32])
+	t.Run("int64", testIntegerArithmeticNullSlotValues[int64])
+	t.Run("uint8", testIntegerArithmeticNullSlotValues[uint8])
+	t.Run("uint16", testIntegerArithmeticNullSlotValues[uint16])
+	t.Run("uint32", testIntegerArithmeticNullSlotValues[uint32])
+	t.Run("uint64", testIntegerArithmeticNullSlotValues[uint64])
+}
+
+func testIntegerArithmeticNullSlotValues[T arrow.IntType | arrow.UintType](t *testing.T) {
+	type testCase struct {
+		fn       string
+		args     [][]T // the second row fails, unless one of its values is null
+		expected []T
+	}
+	five, minVal, maxVal := T(5), kernels.MinOf[T](), kernels.MaxOf[T]()
+	tests := []testCase{
+		{"multiply", [][]T{{5, maxVal, 7}, {2, 2, 2}}, []T{10, 0, 14}},
+		{"multiply", [][]T{{2, 2, 2}, {5, maxVal, 7}}, []T{10, 0, 14}},
+	}
+	if minVal < 0 {
+		tests = append(tests,
+			testCase{"power_unchecked", [][]T{{2, 2, 2}, {2, minVal, 3}}, []T{4, 0, 8}},
+			testCase{"negate", [][]T{{5, minVal, 7}}, []T{-five, 0, -five - 2}},
+			testCase{"abs", [][]T{{-five, minVal, 7}}, []T{5, 0, 7}})
+	}
+
+	for _, tt := range tests {
+		for nullArg := range tt.args {
+			t.Run(fmt.Sprintf("%s/null in argument %d", tt.fn, nullArg), func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(context.Background(), mem)
+
+				// arrays with an offset, whose second value may be null
+				newArray := func(values []T, valid bool) arrow.Array {
+					arr := exec.ArrayFromSliceWithValid(mem, append([]T{0}, values...), []bool{true, true, valid, true})
+					defer arr.Release()
+					return array.NewSlice(arr, 1, 4)
+				}
+				newChunked := func(arr arrow.Array) compute.Datum {
+					return &compute.ChunkedDatum{Value: arrow.NewChunked(arr.DataType(), []arrow.Array{arr, arr})}
+				}
+				checkCall := func(expected compute.Datum, args ...compute.Datum) {
+					out, err := compute.CallFunction(ctx, tt.fn, nil, args...)
+					require.NoError(t, err)
+					defer out.Release()
+					assertDatumsEqual(t, expected, out, nil, nil)
+				}
+
+				var arrays, chunked, noNulls []compute.Datum
+				for i, values := range tt.args {
+					arr, valid := newArray(values, i != nullArg), newArray(values, true)
+					defer arr.Release()
+					defer valid.Release()
+					arrays = append(arrays, compute.NewDatumWithoutOwning(arr))
+					noNulls = append(noNulls, compute.NewDatumWithoutOwning(valid))
+					chunked = append(chunked, newChunked(arr))
+					defer chunked[i].Release()
+				}
+				expectedArr := newArray(tt.expected, false)
+				defer expectedArr.Release()
+				expected, expectedChunked := compute.NewDatumWithoutOwning(expectedArr), newChunked(expectedArr)
+				defer expectedChunked.Release()
+
+				checkScalar(t, tt.fn, arrays, expected, nil)
+				checkCall(expectedChunked, chunked...)
+
+				// the values that are all the same can also be a scalar
+				for i, values := range tt.args {
+					if i != nullArg && values[0] == values[1] {
+						args := slices.Clone(arrays)
+						args[i] = compute.NewDatum(scalar.MakeScalar(values[0]))
+						checkCall(expected, args...)
+					}
+				}
+
+				_, err := compute.CallFunction(ctx, tt.fn, nil, noNulls...)
+				assert.ErrorIs(t, err, arrow.ErrInvalid)
+			})
+		}
 	}
 }
 

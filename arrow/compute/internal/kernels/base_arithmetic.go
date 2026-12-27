@@ -132,6 +132,27 @@ func getGoArithmeticBinary[OutT, Arg0T, Arg1T arrow.NumericType](op func(a Arg0T
 	}
 }
 
+// getGoArithmeticFallibleBinary returns the kernel for an op that can fail.
+func getGoArithmeticFallibleBinary[OutT, Arg0T, Arg1T arrow.NumericType](op func(a Arg0T, b Arg1T, e *error) OutT) exec.ArrayKernelExec {
+	return retryNotNull(
+		ScalarBinary(getGoArithmeticBinary(op)),
+		ScalarBinaryNotNull(func(_ *exec.KernelCtx, a Arg0T, b Arg1T, e *error) OutT {
+			return op(a, b, e)
+		}))
+}
+
+// retryNotNull runs allSlots, which is fast because it does not look at the
+// validity bitmaps, and if that fails runs notNull, which skips the nulls. The
+// value in a null slot is arbitrary, so it must not make a kernel fail.
+func retryNotNull(allSlots, notNull exec.ArrayKernelExec) exec.ArrayKernelExec {
+	return func(ctx *exec.KernelCtx, batch *exec.ExecSpan, out *exec.ExecResult) error {
+		if err := allSlots(ctx, batch, out); err == nil {
+			return nil
+		}
+		return notNull(ctx, batch, out)
+	}
+}
+
 var (
 	errOverflow      = fmt.Errorf("%w: overflow", arrow.ErrInvalid)
 	errDivByZero     = fmt.Errorf("%w: divide by zero", arrow.ErrInvalid)
@@ -223,7 +244,7 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 			return nil
 		})
 	case OpPower:
-		return ScalarBinary(getGoArithmeticBinary(func(a, b InT, err *error) OutT {
+		return getGoArithmeticFallibleBinary(func(a, b InT, err *error) OutT {
 			if b < 0 {
 				*err = errNegativePower
 				return 0
@@ -244,7 +265,7 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 				exp >>= 1
 			}
 			return OutT(pow)
-		}))
+		})
 	case OpAddChecked:
 		shiftBy := (SizeOf[InT]() * 8) - 1
 		signed := ^InT(0) < 0
@@ -286,13 +307,13 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 			return
 		})
 	case OpMulChecked:
-		return ScalarBinary(getGoArithmeticBinary(func(a, b InT, e *error) (out OutT) {
+		return getGoArithmeticFallibleBinary(func(a, b InT, e *error) (out OutT) {
 			o, err := mulWithOverflow(a, b)
 			if err != nil {
 				*e = err
 			}
 			return OutT(o)
-		}))
+		})
 	case OpDivChecked:
 		// for signed types, ^InT(0) is -1 and min / -1 overflows
 		minusOne, min := ^InT(0), MinOf[InT]()
@@ -312,7 +333,7 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 		if ones := ^InT(0); ones < 0 {
 			shiftBy := (SizeOf[InT]() * 8) - 1
 			min := MinOf[InT]()
-			return ScalarUnary(func(_ *exec.KernelCtx, arg []InT, out []OutT) error {
+			allSlots := ScalarUnary(func(_ *exec.KernelCtx, arg []InT, out []OutT) error {
 				for i, v := range arg {
 					if v == min {
 						return errOverflow
@@ -327,6 +348,15 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 				}
 				return nil
 			})
+			return retryNotNull(allSlots, ScalarUnaryNotNull(func(_ *exec.KernelCtx, v InT, e *error) OutT {
+				if v == min {
+					*e = errOverflow
+				}
+				if v < 0 {
+					v = -v
+				}
+				return OutT(v)
+			}))
 		}
 		if SizeOf[InT]() == SizeOf[OutT]() {
 			return ScalarUnary(func(_ *exec.KernelCtx, arg []InT, out []OutT) error {
@@ -344,7 +374,7 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 		if ones := ^InT(0); ones < 0 {
 			min := MinOf[InT]()
 			// signed
-			return ScalarUnary(func(_ *exec.KernelCtx, arg []InT, out []OutT) error {
+			allSlots := ScalarUnary(func(_ *exec.KernelCtx, arg []InT, out []OutT) error {
 				for i, v := range arg {
 					if v != min {
 						out[i] = OutT(-v)
@@ -354,6 +384,12 @@ func getGoArithmeticOpIntegral[InT, OutT arrow.UintType | arrow.IntType](op Arit
 				}
 				return nil
 			})
+			return retryNotNull(allSlots, ScalarUnaryNotNull(func(_ *exec.KernelCtx, v InT, e *error) OutT {
+				if v == min {
+					*e = errOverflow
+				}
+				return OutT(-v)
+			}))
 		}
 	case OpPowerChecked:
 		return ScalarBinaryNotNull(func(_ *exec.KernelCtx, base, exp InT, e *error) OutT {
@@ -658,28 +694,28 @@ func getGoArithmeticOpFloating[InT, OutT constraints.Float](op ArithmeticOp) exe
 func timeDurationOp[OutT, Arg0T, Arg1T ~int32 | ~int64](multiple int64, op ArithmeticOp) exec.ArrayKernelExec {
 	switch op {
 	case OpAdd:
-		return ScalarBinary(getGoArithmeticBinary(func(a Arg0T, b Arg1T, e *error) OutT {
+		return getGoArithmeticFallibleBinary(func(a Arg0T, b Arg1T, e *error) OutT {
 			result := OutT(a) + OutT(b)
 			if result < 0 || multiple <= int64(result) {
 				*e = fmt.Errorf("%w: %d is not within acceptable range of [0, %d) s", arrow.ErrInvalid, result, multiple)
 			}
 			return result
-		}))
+		})
 	case OpSub:
-		return ScalarBinary(getGoArithmeticBinary(func(a Arg0T, b Arg1T, e *error) OutT {
+		return getGoArithmeticFallibleBinary(func(a Arg0T, b Arg1T, e *error) OutT {
 			result := OutT(a) - OutT(b)
 			if result < 0 || multiple <= int64(result) {
 				*e = fmt.Errorf("%w: %d is not within acceptable range of [0, %d) s", arrow.ErrInvalid, result, multiple)
 			}
 			return result
-		}))
+		})
 	case OpAddChecked:
 		shiftBy := (SizeOf[OutT]() * 8) - 1
 		// ie: uint32 does a >> 31 at the end, int32 does >> 30
 		if ^OutT(0) < 0 {
 			shiftBy--
 		}
-		return ScalarBinary(getGoArithmeticBinary(func(a Arg0T, b Arg1T, e *error) (result OutT) {
+		return getGoArithmeticFallibleBinary(func(a Arg0T, b Arg1T, e *error) (result OutT) {
 			left, right := OutT(a), OutT(b)
 			result = left + right
 			carry := ((left & right) | ((left | right) &^ result)) >> shiftBy
@@ -691,14 +727,14 @@ func timeDurationOp[OutT, Arg0T, Arg1T ~int32 | ~int64](multiple int64, op Arith
 				*e = fmt.Errorf("%w: %d is not within acceptable range of [0, %d) s", arrow.ErrInvalid, result, multiple)
 			}
 			return
-		}))
+		})
 	case OpSubChecked:
 		shiftBy := (SizeOf[OutT]() * 8) - 1
 		// ie: uint32 does a >> 31 at the end, int32 does >> 30
 		if ^OutT(0) < 0 {
 			shiftBy--
 		}
-		return ScalarBinary(getGoArithmeticBinary(func(a Arg0T, b Arg1T, e *error) (result OutT) {
+		return getGoArithmeticFallibleBinary(func(a Arg0T, b Arg1T, e *error) (result OutT) {
 			left, right := OutT(a), OutT(b)
 			result = left - right
 			carry := ((^left & right) | (^(left ^ right) & result)) >> shiftBy
@@ -710,7 +746,7 @@ func timeDurationOp[OutT, Arg0T, Arg1T ~int32 | ~int64](multiple int64, op Arith
 				*e = fmt.Errorf("%w: %d is not within acceptable range of [0, %d) s", arrow.ErrInvalid, result, multiple)
 			}
 			return
-		}))
+		})
 	}
 	return nil
 }
